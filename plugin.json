@@ -1,0 +1,46 @@
+{
+  "name": "Vinyl 33",
+  "manufacturer": "uniqid",
+  "version": "1.3.0",
+  "format": "vst2",
+  "kind": "effect",
+  "uid": "SHwa",
+  "numInputs": 2,
+  "numOutputs": 2,
+  "category": "Effect",
+  "shortName": "Vinyl 33",
+  "knobs": [
+    {
+      "parameter": 1,
+      "label": "Press"
+    },
+    {
+      "parameter": 2,
+      "label": "Dust"
+    },
+    {
+      "parameter": 3,
+      "label": "Warp"
+    }
+  ],
+  "shiftKnobs": [
+    {
+      "parameter": 0,
+      "label": "Level"
+    },
+    {
+      "parameter": 4,
+      "label": "Peak"
+    },
+    {
+      "parameter": 5,
+      "label": "Lift"
+    }
+  ],
+  "file32": "VST/vinyl-33-arm32.so",
+  "file64": "VST/vinyl-33-arm64.so",
+  "description": "Vinyl 33: worn-record effect with an upward compressor, hiss and crackle, and wow and flutter.",
+  "author": "uniqid",
+  "url": "",
+  "license": "MIT"
+}
