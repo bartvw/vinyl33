@@ -6,7 +6,7 @@ flutter.
 
 | Knob | Parameter | Range |
 |---|---|---|
-| 1 | Press | 0..100. Lifts quiet sound; even at 0 it adds a little. At 100 it pulls everything towards about -13 dBFS. |
+| 1 | Press | 0..100. Lifts quiet sound: very quiet passages by about +12 dB at 0, up to about +36 dB at 100. Just above 0 it also takes loud sound down a little (about 2 to 3 dB); from about 25 up it lifts loud sound too. At 100 it pulls everything towards about -13 dBFS. |
 | 2 | Dust | 0..100. Hiss and crackle. |
 | 3 | Warp | 0..100. Pitch wobble; depth grows with the square of the knob (about 5% peak at 100). |
 | SHIFT + 1 | Level | -24..+12 dB output level. |

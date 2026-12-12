@@ -5,7 +5,8 @@ A worn-record effect for Akai's standalone MPCs, mainly the **MPC Sample**,
 where it runs as a Knob FX. It is a VST 2.4-ABI plugin built with inMusic's
 MIT-licensed [MPC Plugin Builder SDK](https://github.com/inmusic-software/mpc-plugin-builder-sdk).
 
-Signal chain (mono treatment: both channels get identical processing):
+Signal chain (both channels get identical processing; the compressor uses
+one gain for both, from (L+R)/2):
 input → upward compressor → wow/flutter delay → fixed tone (low shelf +
 2 low-passes) → + hiss + crackle → Level.
 
@@ -13,6 +14,9 @@ input → upward compressor → wow/flutter delay → fixed tone (low shelf +
 - `src/Vinyl33.cpp`: all the DSP and the plugin definition.
 - `src/HissFir.h`: **generated**, don't edit by hand. 255-tap FIR tables
   (44.1 and 48 kHz) that colour white noise into the hiss spectrum.
+- `src/PressCurves.h`: **generated**, don't edit by hand. The compressor's
+  gain curves (one per Press point, blended between points) and its
+  detector timing.
 - `plugin.json`: name, vendor, uid, version, Knob FX mapping (`knobs`,
   `shiftKnobs`, by parameter **index**).
 - `ui.json`: screen layout for the touchscreen MPCs.
@@ -60,8 +64,9 @@ python3 tools/build.py path/to/vinyl33 --target desktop --zig ...    # macOS VST
   held for 50 ms after `reset()`.
 - **Resets** (a double press on Stop makes the MPC suspend and resume, so
   the framework calls `prepare()`/`reset()`). After a reset:
-  - the compressor starts at **unity gain**, not at its silence gain
-    (otherwise audio right after a reset bursts to full scale: a pop);
+  - the compressor's detector starts as if it had just heard a moderate
+    level (-20 dB), not silence: silence gets up to +36 dB of gain, and
+    audio resuming mid-stream would otherwise burst to full scale (a pop);
   - the input to the wow delay fades in over 5 ms;
   - hiss and crackle stay **off** until input above about -90 dBFS arrives,
     then fade in over 50 ms (users expect a double Stop to silence
@@ -75,12 +80,18 @@ python3 tools/build.py path/to/vinyl33 --target desktop --zig ...    # macOS VST
   `process()`. The host processes **in place** (inputs and outputs share
   memory): read a frame's inputs before writing its outputs. Handle any
   block size up to the announced maximum.
-- **Tuning constants** (compressor tables, detector and gain timing,
-  silence gains, wow/flutter, hiss level and rotation depth, crackle
+- **Compressor:** a power detector on (L+R)/2 whose time constants follow
+  the level (slower when quiet, in both directions), plus a peak path with
+  an instant attack, so a lone loud sample after silence isn't given the
+  full silence gain. The gain is read straight off the curve, with no
+  further smoothing. Coefficients come from per-level tables built in
+  `prepare()`.
+- **Tuning constants** (compressor curves and detector timing,
+  wow/flutter, hiss level and rotation depth, crackle
   statistics, tone filters) are deliberate; don't retune them by ear.
   If you change one, say so and say how it was checked.
 - **Version:** bump both `plugin.json` `"version"` and `info.version`
-  (1.3.0 = 1300) together.
+  (1.4.0 = 1400) together.
 - **Public repo hygiene:** no other manufacturers' product names,
   trademarks, code, firmware, audio or data in files, comments or commit
   messages, and nothing about how the sound was designed or what it was

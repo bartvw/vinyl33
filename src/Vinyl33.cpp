@@ -3,7 +3,8 @@
 // A worn-record effect.
 //
 // Chain (both channels get the same treatment):
-//   input -> compressor (smoothed mean-|x| detector, gain curve per Press setting)
+//   input -> compressor (power detector whose speed follows the level, plus a
+//            peak path; one gain for both channels; gain curve per Press setting)
 //         -> wow/flutter (modulated delay: triangle wow + 10 Hz flutter)
 //         -> fixed tone (low shelf +1.7 dB @349 Hz, low-pass 21.4 kHz + 10.7 kHz)
 //         -> + hiss (FIR-coloured noise, level follows the record's rotation)
@@ -15,6 +16,7 @@
 
 #include "mpc_plugin.h"
 #include "HissFir.h"
+#include "PressCurves.h"
 
 #include <algorithm>
 #include <atomic>
@@ -42,22 +44,15 @@ constexpr double kPi          = 3.14159265358979323846;
 // ---------------------------------------------------------------------------
 // Tuning
 // ---------------------------------------------------------------------------
-// Compressor gain (dB) vs detector level (dB) at Press 0 / 50 / 100. A sine
-// with peak P dBFS reads about P - 3.92 dB on the detector.
-constexpr int kCompPoints = 8;
-const float kCompDet[kCompPoints]     = {-45.92f, -39.92f, -33.92f, -27.92f, -21.92f, -15.92f, -9.92f, -3.92f};
-const float kCompGain0[kCompPoints]   = {3.894f, 2.13f, 1.16f, 0.628f, 0.262f, 0.089f, -0.015f, -0.082f};
-const float kCompGain50[kCompPoints]  = {15.493f, 10.992f, 7.708f, 5.403f, 3.575f, 2.511f, 1.802f, 0.807f};
-const float kCompGain100[kCompPoints] = {24.495f, 18.403f, 13.277f, 8.289f, 3.562f, -1.804f, -6.309f, -10.644f};
-constexpr float kCompFloorDb = -66.0f;   // detector level where the silence gain is reached
-// Gain in digital silence (dB) at Press 0 / 50 / 100: below the lowest table
-// level the gain eases to these, so the first sound after silence isn't
-// over-boosted.
-constexpr float kSilenceGain0 = 2.60f, kSilenceGain50 = 10.79f, kSilenceGain100 = 17.0f;
-constexpr float kDetRiseMs   = 1.681f;
-constexpr float kDetFallMs   = 1.091f;
-constexpr float kGainFallMs  = 0.092f;   // "attack"
-constexpr float kGainRiseMs  = 16.506f;  // "release"
+// Compressor: curves and detector timing are in PressCurves.h.
+// Coefficient tables over detector level: kCoefLo .. kCoefLo + kCoefN * kCoefStep dB.
+constexpr float kCoefLo = -160.0f, kCoefStep = 0.25f;
+constexpr int   kCoefN  = 721;
+// After a reset the detector starts as if it had just heard a moderate
+// level (power, dB), not silence: audio that resumes mid-stream (the MPC
+// suspends and resumes on a double stop) must not get the full silence
+// gain (up to +36 dB) before the detector catches up.
+constexpr float kResetLevelDb = -20.0f;
 
 constexpr double kWowHz        = 0.561;
 constexpr double kWowBase      = 0.000407121;  // peak speed deviation at Warp 0
@@ -164,10 +159,24 @@ public:
         (void)maxBlockSize;
         rate_ = sampleRate;
 
-        detRise_  = coef(kDetRiseMs);  detFall_  = coef(kDetFallMs);
+        // Detector coefficients per level: 1 - exp(-1 / (t(L) * rate)).
+        attCoef_.assign(kCoefN, 0.0f);
+        relCoef_.assign(kCoefN, 0.0f);
+        auto tc = [](double L, double ref, double slope) {
+            const double t = ref * std::pow(2.0, -(L + 40.0) / slope);
+            return std::fmin(kDetMaxMs, std::fmax(kDetMinMs, t));
+        };
+        for (int i = 0; i < kCoefN; ++i)
+        {
+            const double L = kCoefLo + i * kCoefStep;
+            attCoef_[(size_t)i] = (float)(1.0 - std::exp(-1.0 / (tc(L, kDetAttackRefMs, kDetAttackSlope) * 1e-3 * rate_)));
+            relCoef_[(size_t)i] = (float)(1.0 - std::exp(-1.0 / (tc(L, kDetReleaseRefMs, kDetReleaseSlope) * 1e-3 * rate_)));
+        }
+        fastCoef_ = (float)(1.0 - std::exp(-1.0 / (kDetFastMs * 1e-3 * rate_)));
+        peakAtt_  = (float)(1.0 - std::exp(-1.0 / (kPeakAttackMs * 1e-3 * rate_)));
+        peakRel_  = (float)(1.0 - std::exp(-1.0 / (kPeakReleaseMs * 1e-3 * rate_)));
         inFadeStep_ = (float)(1.0 / (0.005 * rate_));   // 5 ms fade-in after a reset
         noiseGateStep_ = (float)(1.0 / (0.05 * rate_)); // 50 ms noise fade-in once armed
-        gainFall_ = coef(kGainFallMs); gainRise_ = coef(kGainRiseMs);
 
         // Wow delay: fixed centre at half the largest excursion, so turning
         // Warp never makes the delay jump.
@@ -209,15 +218,13 @@ public:
 
     void reset() override
     {
-        env_ = 0; wp_ = 0; hp_ = 0; cp_ = 0; wowPh_ = 0; flutPh_ = 0;
+        wp_ = 0; hp_ = 0; cp_ = 0; wowPh_ = 0; flutPh_ = 0;
         curveFor_ = -1.0f;
         updateCurve(get(kComp));
-        // Start the compressor at unity gain, not at the full upward gain a
-        // long silence would give: audio arriving right after a reset (the
-        // MPC suspends and resumes on a double stop) must not be boosted by
-        // 20-30 dB until the detector catches up. The release then brings
-        // the gain to where it belongs within a few tens of ms.
-        gainDb_ = 0.0f;
+        detPow_  = std::pow(10.0f, kResetLevelDb * 0.1f);   // see kResetLevelDb
+        fastPow_ = 0.0f;
+        peakPow_ = 0.0f;
+        gainDb_  = lookup(kResetLevelDb);
         inFade_ = 0.0f;                                // fade the delay input in again
         noiseArmed_ = false;                           // silent until audio comes through
         noiseGate_ = 0.0f;
@@ -265,16 +272,20 @@ public:
             noise_  += smooth * (noiseT - noise_);
             wowDev_ += (double)smooth * (wowT - wowDev_);
 
-            // --- compressor: one detector for both channels (mean of |L|, |R|)
+            // --- compressor: one detector for both channels, on (L+R)/2
             float a = 0;
             for (int ch = 0; ch < nch; ++ch) a += std::fabs(in[ch]);
             a /= (float)nch;
             if (!noiseArmed_ && a > kNoiseArmLevel) noiseArmed_ = true;
-            const float kd = a > env_ ? detRise_ : detFall_;
-            env_ = kd * env_ + (1 - kd) * a;
-            const float tgt = lookup(20.0f * std::log10(env_ + 1e-12f));
-            const float kg  = tgt < gainDb_ ? gainFall_ : gainRise_;
-            gainDb_ = kg * gainDb_ + (1 - kg) * tgt;
+            const float mid = nch > 1 ? 0.5f * (in[0] + in[1]) : in[0];
+            const float q   = mid * mid;
+            fastPow_ += fastCoef_ * (q - fastPow_);
+            // rising: speed set by the fast envelope's level; falling: by its own
+            const float kd = q > detPow_ ? coefAt(attCoef_, fastPow_) : coefAt(relCoef_, detPow_);
+            detPow_ += kd * (q - detPow_);
+            peakPow_ += (q > peakPow_ ? peakAtt_ : peakRel_) * (q - peakPow_);
+            const float lev = std::fmax(powDb(detPow_), powDb(peakPow_) + kPeakOffsetDb);
+            gainDb_ = lookup(lev);
             const float g = dbToGain(gainDb_);
             gainSum += gainDb_;
 
@@ -372,7 +383,7 @@ private:
         info.name         = "Vinyl 33";
         info.vendor       = "uniqid";      // must match plugin.json "manufacturer"
         info.uniqueId     = MPC_FOURCC(kUid[0], kUid[1], kUid[2], kUid[3]);
-        info.version      = 1300;
+        info.version      = 1400;
         info.isInstrument = false;
         info.numInputs    = 2;
         info.numOutputs   = 2;
@@ -419,55 +430,51 @@ private:
         }
         if (gainChanged)
         {
-            setNormalised(kCompMeter, mpc::clamp((gShow + 24.0f) / 54.0f, 0.0f, 1.0f));
+            setNormalised(kCompMeter, mpc::clamp((gShow + 24.0f) / 64.0f, 0.0f, 1.0f));
             notifyHostParameterChanged(kCompMeter);
         }
     }
-    float coef(float ms) const { return (float)std::exp(-1.0 / (ms * 0.001 * rate_)); }
+    static float powDb(float p) { return 10.0f * std::log10(p + 1e-30f); }
+    static float coefAt(const std::vector<float>& t, float p)
+    {
+        const int i = (int)((powDb(p) - kCoefLo) / kCoefStep + 0.5f);
+        return t[(size_t)mpc::clamp(i, 0, kCoefN - 1)];
+    }
     static double wowTarget(float knob)
     {
         const double k = knob * 0.01;
         return kWowBase + kWowK2 * k * k;
     }
 
-    // Gain curve for the current Press value: linear blend of the three curves.
+    // Gain curve for the current Press value: blend of the two nearest curves.
     void updateCurve(float comp)
     {
         if (comp == curveFor_) return;
         curveFor_ = comp;
-        const float* lo = comp <= 50 ? kCompGain0 : kCompGain50;
-        const float* hi = comp <= 50 ? kCompGain50 : kCompGain100;
-        const float  t  = comp <= 50 ? comp / 50.0f : (comp - 50.0f) / 50.0f;
-        for (int i = 0; i < kCompPoints; ++i) curve_[i] = (1 - t) * lo[i] + t * hi[i];
-        silenceGain_ = comp <= 50 ? kSilenceGain0 + (kSilenceGain50 - kSilenceGain0) * t
-                                  : kSilenceGain50 + (kSilenceGain100 - kSilenceGain50) * t;
+        comp = mpc::clamp(comp, 0.0f, 100.0f);
+        int j = 0;
+        while (j < kPressPoints - 2 && comp > kPressKnob[j + 1]) ++j;
+        const float t = (comp - kPressKnob[j]) / (kPressKnob[j + 1] - kPressKnob[j]);
+        for (int i = 0; i < kPressLevels; ++i)
+            curve_[i] = (1 - t) * kPressGain[j][i] + t * kPressGain[j + 1][i];
     }
     float lookup(float x) const
     {
-        if (x <= kCompDet[0])
-        {
-            if (x <= kCompFloorDb) return silenceGain_;
-            const float f = (x - kCompFloorDb) / (kCompDet[0] - kCompFloorDb);
-            return silenceGain_ + f * (curve_[0] - silenceGain_);
-        }
-        if (x >= kCompDet[kCompPoints - 1])
-        {
-            const float s = (curve_[kCompPoints - 1] - curve_[kCompPoints - 2])
-                          / (kCompDet[kCompPoints - 1] - kCompDet[kCompPoints - 2]);
-            return curve_[kCompPoints - 1] + s * (x - kCompDet[kCompPoints - 1]);
-        }
-        int i = 0;
-        while (x > kCompDet[i + 1]) ++i;
-        const float f = (x - kCompDet[i]) / (kCompDet[i + 1] - kCompDet[i]);
-        return curve_[i] + f * (curve_[i + 1] - curve_[i]);
+        const float f = (x - kPressLevel0) / kPressLevelStep;
+        if (f <= 0.0f) return curve_[0];
+        if (f >= (float)(kPressLevels - 1))
+            return curve_[kPressLevels - 1] + (curve_[kPressLevels - 1] - curve_[kPressLevels - 2]) * (f - (kPressLevels - 1));
+        const int   i = (int)f;
+        const float u = f - (float)i;
+        return curve_[i] + u * (curve_[i + 1] - curve_[i]);
     }
 
     double rate_ = 44100.0;
-    float  detRise_ = 0, detFall_ = 0, gainFall_ = 0, gainRise_ = 0;
-    float  env_ = 0, gainDb_ = 0;
-    float  curve_[kCompPoints] = {};
+    std::vector<float> attCoef_, relCoef_;
+    float  fastCoef_ = 0, peakAtt_ = 0, peakRel_ = 0;
+    float  detPow_ = 0, fastPow_ = 0, peakPow_ = 0, gainDb_ = 0;
+    float  curve_[kPressLevels] = {};
     float  curveFor_ = -1.0f;
-    float  silenceGain_ = 0.0f;
 
     std::vector<float> delay_[kMaxChannels];
     int    delayMask_ = 0, wp_ = 0;
